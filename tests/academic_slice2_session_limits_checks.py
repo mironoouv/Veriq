@@ -212,7 +212,7 @@ def main() -> None:
     assert later[1] > initial[1]  # trusted SQL caller enlarged the idle deadline
     assert later[2] == initial[2]  # stored absolute deadline still caps the session
 
-    privileged_partial = list(default.limits[:2])
+    privileged_partial: list[object] = list(default.limits[:2])
     assert (
         selected_limits(store, ADMIN, ORG, 1, privileged_partial)[1:]
         == default.limits[:2]
