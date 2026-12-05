@@ -20,9 +20,11 @@ WORKER = "veriq_test_policy_worker"
 POLICY_OWNER = "veriq_test_policy_owner"
 ROLES = (EXECUTOR, READER, API, WORKER, POLICY_OWNER)
 LOCK = f"SELECT version FROM {TABLE} WHERE policy_key='transfer' FOR SHARE NOWAIT"
+MODEL_CALL = f"SELECT {SCHEMA}.model_admit(%s,%s)"
 STATE = f"""
     SELECT policy_key,version,active,privileged_idle,privileged_absolute,
-           ordinary_idle,ordinary_absolute,lock_marker
+           ordinary_idle,ordinary_absolute,lock_marker,
+           admission_open,admission_revision
     FROM {TABLE} WHERE policy_key='transfer'
 """
 
@@ -113,6 +115,40 @@ def limits_of(
     return cast(tuple[timedelta, timedelta, timedelta, timedelta], state[3:7])
 
 
+def switch_admission(
+    writer: Engine,
+    version: int,
+    expected_revision: int,
+    opened: bool,
+    pids: Queue[int] | None = None,
+) -> int | None:
+    """Test-only CAS writer, separate from the policy interval version."""
+    with writer.begin() as db:
+        db.exec_driver_sql("SET LOCAL statement_timeout='12s'")
+        if pids is not None:
+            pids.put(db.exec_driver_sql("SELECT pg_backend_pid()").scalar_one())
+        return cast(
+            int | None,
+            db.exec_driver_sql(
+                f"UPDATE {TABLE} SET admission_open=%s, "
+                "admission_revision=admission_revision+1 "
+                "WHERE policy_key='transfer' AND version=%s "
+                "AND admission_revision=%s RETURNING admission_revision",
+                (opened, version, expected_revision),
+            ).scalar_one_or_none(),
+        )
+
+
+def event_count(owner: Engine) -> int:
+    with owner.connect() as db:
+        return cast(
+            int,
+            db.exec_driver_sql(
+                f"SELECT count(*) FROM {SCHEMA}.admission_events"
+            ).scalar_one(),
+        )
+
+
 def setup(owner: Engine) -> None:
     with owner.connect() as db:
         assert db.exec_driver_sql("SHOW server_version_num").scalar_one() == "170011"
@@ -141,7 +177,10 @@ def setup(owner: Engine) -> None:
                 privileged_absolute interval NOT NULL,
                 ordinary_idle interval NOT NULL,
                 ordinary_absolute interval NOT NULL,
-                lock_marker smallint NOT NULL DEFAULT 0 CHECK (lock_marker=0)
+                lock_marker smallint NOT NULL DEFAULT 0 CHECK (lock_marker=0),
+                admission_open boolean NOT NULL DEFAULT false,
+                admission_revision bigint NOT NULL DEFAULT 1
+                    CHECK (admission_revision > 0)
             )
         """)
         db.exec_driver_sql(f"ALTER TABLE {TABLE} OWNER TO {POLICY_OWNER}")
@@ -149,7 +188,8 @@ def setup(owner: Engine) -> None:
         db.exec_driver_sql(f"""
             GRANT SELECT (policy_key,version,active,privileged_idle,
                           privileged_absolute,ordinary_idle,ordinary_absolute,
-                          lock_marker) ON {TABLE} TO {EXECUTOR}, {READER}
+                          lock_marker,admission_open,admission_revision)
+            ON {TABLE} TO {EXECUTOR}, {READER}
         """)
         db.exec_driver_sql(f"GRANT UPDATE (lock_marker) ON {TABLE} TO {EXECUTOR}")
         db.exec_driver_sql(f"""
@@ -161,6 +201,44 @@ def setup(owner: Engine) -> None:
                 interval '2 hours',interval '12 hours'
             )
         """)
+        db.exec_driver_sql(f"""
+            CREATE TABLE {SCHEMA}.admission_events (
+                id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                marker text NOT NULL CHECK (marker='synthetic admission')
+            )
+        """)
+        db.exec_driver_sql(f"REVOKE ALL ON TABLE {SCHEMA}.admission_events FROM PUBLIC")
+        db.exec_driver_sql(
+            f"GRANT INSERT (marker) ON {SCHEMA}.admission_events TO {EXECUTOR}"
+        )
+        db.exec_driver_sql(f"""
+            CREATE FUNCTION {SCHEMA}.model_admit(
+                expected_version bigint, expected_revision bigint
+            ) RETURNS boolean LANGUAGE plpgsql SECURITY INVOKER
+            SET search_path=pg_catalog AS $$
+            DECLARE current_row record;
+            BEGIN
+                SELECT active,admission_open,version,admission_revision
+                  INTO current_row FROM {TABLE}
+                 WHERE policy_key='transfer' FOR SHARE NOWAIT;
+                IF NOT FOUND OR (
+                    current_row.active AND current_row.admission_open
+                    AND current_row.version=expected_version
+                    AND current_row.admission_revision=expected_revision
+                ) IS NOT TRUE THEN
+                    RETURN false;
+                END IF;
+                INSERT INTO {SCHEMA}.admission_events(marker)
+                    VALUES ('synthetic admission');
+                RETURN true;
+            END $$
+        """)
+        db.exec_driver_sql(
+            f"REVOKE ALL ON FUNCTION {SCHEMA}.model_admit(bigint,bigint) FROM PUBLIC"
+        )
+        db.exec_driver_sql(
+            f"GRANT EXECUTE ON FUNCTION {SCHEMA}.model_admit(bigint,bigint) TO {EXECUTOR}"
+        )
         db.exec_driver_sql(f"""
             CREATE TABLE {SCHEMA}.synthetic_tenants (
                 tenant text PRIMARY KEY, marker text NOT NULL
@@ -203,6 +281,8 @@ def check_acl(owner: Engine, engines: dict[str, Engine]) -> None:
             "privileged_absolute",
             "ordinary_idle",
             "ordinary_absolute",
+            "admission_open",
+            "admission_revision",
         ):
             assert not db.exec_driver_sql(
                 f"SELECT has_column_privilege('{TABLE}','{column}','UPDATE')"
@@ -238,6 +318,9 @@ def check_acl(owner: Engine, engines: dict[str, Engine]) -> None:
                 f"UPDATE {TABLE} SET lock_marker=0",
                 f"INSERT INTO {TABLE}(policy_key,version,active) VALUES ('x',1,true)",
                 f"DELETE FROM {TABLE}",
+                f"UPDATE {TABLE} SET admission_open=true",
+                f"UPDATE {TABLE} SET admission_revision=2",
+                f"SELECT {SCHEMA}.model_admit(1,1)",
             ):
                 expect_state(db, statement, "42501")
     assert policy_state(owner) == before
@@ -394,6 +477,133 @@ def check_versions(owner: Engine, engines: dict[str, Engine]) -> None:
     assert tenants(owner) == tenant_before
 
 
+def check_admission(owner: Engine, engines: dict[str, Engine]) -> None:
+    executor = engines[EXECUTOR]
+    writer = engines[POLICY_OWNER]
+    tenant_before = tenants(owner)
+    initial = policy_state(owner)
+    assert initial[1] == 6 and initial[2] is True
+    assert initial[8:] == (False, 1)
+    assert event_count(owner) == 0
+
+    # A direct model SQL call cannot treat active=true as admission.
+    with executor.begin() as db:
+        assert db.exec_driver_sql(MODEL_CALL, (6, 1)).scalar_one() is False
+    assert event_count(owner) == 0
+    assert switch_admission(writer, 6, 1, True) == 2
+    with executor.begin() as db:
+        assert db.exec_driver_sql(MODEL_CALL, (6, 2)).scalar_one() is True
+    assert event_count(owner) == 1
+    open_before = policy_state(owner)
+    for incomplete_pair in ((None, 2), (6, None), (None, None)):
+        with executor.begin() as db:
+            assert db.exec_driver_sql(MODEL_CALL, incomplete_pair).scalar_one() is False
+        assert event_count(owner) == 1
+        assert policy_state(owner) == open_before
+
+    # open -> closed -> open preserves limits/version but invalidates old proof.
+    assert switch_admission(writer, 6, 2, False) == 3
+    assert switch_admission(writer, 6, 3, True) == 4
+    assert policy_state(owner)[1] == 6
+    assert limits_of(policy_state(owner)) == limits_of(initial)
+    with executor.begin() as db:
+        assert db.exec_driver_sql(MODEL_CALL, (6, 2)).scalar_one() is False
+        assert db.exec_driver_sql(MODEL_CALL, (6, 4)).scalar_one() is True
+    assert event_count(owner) == 2
+    assert switch_admission(writer, 6, 2, False) is None
+    assert switch_admission(writer, 5, 4, False) is None
+    assert policy_state(owner)[8:] == (True, 4)
+
+    # A reader already holding FOR SHARE finishes before closure can commit.
+    waiting: Queue[int] = Queue()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with executor.begin() as reader:
+            reader.exec_driver_sql("SET LOCAL statement_timeout='12s'")
+            reader_pid = reader.exec_driver_sql("SELECT pg_backend_pid()").scalar_one()
+            assert reader.exec_driver_sql(MODEL_CALL, (6, 4)).scalar_one() is True
+            future = pool.submit(switch_admission, writer, 6, 4, False, waiting)
+            writer_pid = waiting.get(timeout=5)
+            wait_blocked(owner, reader_pid, writer_pid, future)
+            assert policy_state(owner)[8:] == (True, 4)
+            assert event_count(owner) == 2  # uncommitted useful effect is invisible
+        assert future.result(timeout=12) == 5
+    assert policy_state(owner)[8:] == (False, 5)
+    assert event_count(owner) == 3
+    with executor.begin() as db:
+        assert db.exec_driver_sql(MODEL_CALL, (6, 4)).scalar_one() is False
+    assert event_count(owner) == 3
+
+    # A writer ahead of the final read yields NOWAIT, then a closed-state denial.
+    assert switch_admission(writer, 6, 5, True) == 6
+    with executor.begin() as contender:
+        contender.exec_driver_sql("SET LOCAL statement_timeout='5s'")
+        assert contender.exec_driver_sql(
+            f"SELECT version,admission_revision,admission_open FROM {TABLE}"
+        ).one() == (6, 6, True)
+        with writer.connect() as closing:
+            transaction = closing.begin()
+            try:
+                closing.exec_driver_sql("SET LOCAL statement_timeout='5s'")
+                assert (
+                    closing.exec_driver_sql(
+                        f"UPDATE {TABLE} SET admission_open=false, "
+                        "admission_revision=admission_revision+1 "
+                        "WHERE policy_key='transfer' AND version=6 "
+                        "AND admission_revision=6 RETURNING admission_revision"
+                    ).scalar_one()
+                    == 7
+                )
+                expect_state(contender, f"SELECT {SCHEMA}.model_admit(6,6)", "55P03")
+                assert policy_state(owner)[8:] == (True, 6)
+                transaction.commit()
+            finally:
+                if transaction.is_active:
+                    transaction.rollback()
+        assert contender.exec_driver_sql(MODEL_CALL, (6, 6)).scalar_one() is False
+    assert policy_state(owner)[8:] == (False, 7)
+    assert event_count(owner) == 3
+
+    # A rolled-back or timed-out close never publishes false or a new revision.
+    assert switch_admission(writer, 6, 7, True) == 8
+    with writer.connect() as closing:
+        transaction = closing.begin()
+        try:
+            closing.exec_driver_sql(
+                f"UPDATE {TABLE} SET admission_open=false, "
+                "admission_revision=admission_revision+1 "
+                "WHERE policy_key='transfer' AND admission_revision=8"
+            )
+            assert policy_state(owner)[8:] == (True, 8)
+        finally:
+            transaction.rollback()
+    assert policy_state(owner)[8:] == (True, 8)
+    with executor.begin() as reader:
+        assert reader.exec_driver_sql(LOCK).scalar_one() == 6
+        with writer.connect() as closing:
+            transaction = closing.begin()
+            try:
+                closing.exec_driver_sql("SET LOCAL lock_timeout='250ms'")
+                expect_state(
+                    closing,
+                    f"UPDATE {TABLE} SET admission_open=false, "
+                    "admission_revision=admission_revision+1 "
+                    "WHERE policy_key='transfer' AND admission_revision=8",
+                    "55P03",
+                )
+            finally:
+                transaction.rollback()
+        assert policy_state(owner)[8:] == (True, 8)
+    assert switch_admission(writer, 6, 8, False) == 9
+    with executor.begin() as db:
+        assert db.exec_driver_sql(MODEL_CALL, (6, 9)).scalar_one() is False
+    final = policy_state(owner)
+    assert final[8:] == (False, 9)
+    assert final[1] == initial[1]
+    assert limits_of(final) == limits_of(initial)
+    assert event_count(owner) == 3
+    assert tenants(owner) == tenant_before
+
+
 def main() -> None:
     owner = create_database_engine()
     engines: dict[str, Engine] = {}
@@ -403,9 +613,11 @@ def main() -> None:
         check_acl(owner, engines)
         check_locks(owner, engines)
         check_versions(owner, engines)
+        check_admission(owner, engines)
         print(
             "Policy model: column ACL, share/NOWAIT, writer order, rollback, "
-            "reader compatibility, no-op UPDATE, version A/B/A, stale CAS "
+            "reader compatibility, no-op UPDATE, version A/B/A, admission gate, "
+            "closure races, stale CAS "
             "and synthetic tenant isolation passed"
         )
     finally:
