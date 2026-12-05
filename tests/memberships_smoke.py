@@ -12,6 +12,9 @@ REGISTRATION_CHECKS = Path(__file__).with_name("registration_checks.py")
 AUTH_RATE_CHECKS = Path(__file__).with_name("auth_rate_checks.py")
 MFA_RECOVERY_CHECKS = Path(__file__).with_name("mfa_recovery_checks.py")
 CATALOG_CHECKS = Path(__file__).with_name("academic_catalog_checks.py")
+AUTHORITY_WRITER_CHECKS = Path(__file__).with_name(
+    "academic_slice2_authority_writer_checks.py"
+)
 IMPORT_CHECKS = Path(__file__).with_name("bulk_import_checks.py")
 JOINING_CHECKS = Path(__file__).with_name("organization_joining_checks.py")
 PASSWORD_CHECKS = Path(__file__).with_name("password_recovery_checks.py")
@@ -265,8 +268,21 @@ def main() -> None:
         )
     finally:
         database(f"DROP DATABASE {catalog_db}")
+    authority_db = f"authority_writer_test_{uuid4().hex}"
+    database(f"CREATE DATABASE {authority_db}")
+    try:
+        scratch(authority_db, "alembic", "upgrade", "0025")
+        scratch(
+            authority_db,
+            "python",
+            "-",
+            stdin=AUTHORITY_WRITER_CHECKS.read_text(encoding="utf-8"),
+        )
+        scratch(authority_db, "alembic", "current", "--check-heads")
+    finally:
+        database(f"DROP DATABASE {authority_db}")
     print(
-        "Identity smoke: fresh install, upgrades through 0025, runtime roles, TEN-01 and sessions passed."
+        "Identity smoke: fresh install, upgrades through 0026, runtime roles, TEN-01 and sessions passed."
     )
 
 
