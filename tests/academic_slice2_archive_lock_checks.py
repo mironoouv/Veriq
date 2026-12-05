@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 from academic_catalog_checks import ADMIN, ORG, OTHER, OUTSIDER, role
 from academic_group_teacher_schema_checks import expect_state, fixture
 from sqlalchemy import Connection, Engine, event, text
+from sqlalchemy.exc import DBAPIError
 from veriq.academic_catalog import (
     AcademicCatalog,
     CatalogArchive,
@@ -25,6 +26,10 @@ from veriq.sessions import Sessions, SessionToken
 ROW_LOCK = """
     SELECT status FROM public.study_groups
     WHERE organization_id=:org AND id=:group FOR NO KEY UPDATE NOWAIT
+"""
+SESSION_LOCK = """
+    SELECT id FROM public.auth_sessions
+    WHERE id=:id AND token_hash=:digest FOR NO KEY UPDATE NOWAIT
 """
 PAUSE_KEY = 772345
 
@@ -62,6 +67,19 @@ def events(owner: Engine, org: UUID, group: UUID, action: str) -> int:
             """),
                 {"org": org, "group": group, "action": action},
             ).scalar_one(),
+        )
+
+
+def session_state(owner: Engine, session_id: UUID, digest: bytes) -> tuple[object, ...]:
+    with owner.connect() as db:
+        return tuple(
+            db.execute(
+                text("""
+                    SELECT last_seen_at,idle_expires_at,absolute_expires_at,revoked_at
+                    FROM public.auth_sessions WHERE id=:id AND token_hash=:digest
+                """),
+                {"id": session_id, "digest": digest},
+            ).one()
         )
 
 
@@ -169,6 +187,130 @@ def check_order(
     assert roster(owner) == expected_roster
 
 
+def check_stage(
+    owner: Engine,
+    catalog: AcademicCatalog,
+    actor: SessionToken,
+    sessions: Sessions,
+    pids: Queue[int],
+    rollback_marker: list[bool],
+    group: UUID,
+    other_group: UUID,
+    expected_roster: tuple[object, ...],
+    stage: str,
+) -> None:
+    assert stage in ("authority", "session", "paused_commit", "paused_rollback")
+    gate = actor._gate(sessions.policy)
+    before_session = session_state(owner, gate.session_id, gate.digest)
+    before_status, before_version = group_state(owner, group)
+    action = "archive" if before_status == "active" else "restore"
+    before_events = events(owner, ORG, group, action)
+    other_events = events(owner, OTHER, other_group, action)
+    data = (
+        CatalogArchive(version=before_version)
+        if action == "archive"
+        else CatalogRestore(version=before_version)
+    )
+    rollback_marker[0] = stage == "paused_rollback"
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with owner.begin() as blocker:
+                blocker.exec_driver_sql("SET LOCAL statement_timeout='15s'")
+                if stage == "authority":
+                    blocker.exec_driver_sql(
+                        "SELECT pg_advisory_xact_lock(670013::bigint)"
+                    )
+                elif stage == "session":
+                    assert (
+                        blocker.execute(
+                            text(SESSION_LOCK),
+                            {"id": gate.session_id, "digest": gate.digest},
+                        ).scalar_one()
+                        == gate.session_id
+                    )
+                else:
+                    blocker.exec_driver_sql(
+                        "SELECT pg_advisory_xact_lock(%s)", (PAUSE_KEY,)
+                    )
+                blocker_pid = blocker.exec_driver_sql(
+                    "SELECT pg_backend_pid()"
+                ).scalar_one()
+                future = pool.submit(
+                    catalog.write,
+                    actor,
+                    ORG,
+                    CatalogKind.GROUPS,
+                    group,
+                    data,
+                    uuid4(),
+                )
+                writer_pid = pids.get(timeout=5)
+                wait_for_blocker(owner, blocker_pid, writer_pid, future)
+                assert (
+                    session_state(owner, gate.session_id, gate.digest) == before_session
+                )
+                assert group_state(owner, group) == (before_status, before_version)
+                assert events(owner, ORG, group, action) == before_events
+                if stage != "authority":
+                    with owner.begin() as probe:
+                        probe.exec_driver_sql("SET LOCAL statement_timeout='5s'")
+                        assert not probe.exec_driver_sql(
+                            "SELECT pg_try_advisory_xact_lock(670013::bigint)"
+                        ).scalar_one()
+                        if stage.startswith("paused"):
+                            expect_state(
+                                probe,
+                                SESSION_LOCK,
+                                "55P03",
+                                id=gate.session_id,
+                                digest=gate.digest,
+                            )
+                            expect_state(probe, ROW_LOCK, "55P03", org=ORG, group=group)
+            if stage == "paused_rollback":
+                try:
+                    future.result(timeout=16)
+                except DBAPIError as exc:
+                    assert getattr(exc.orig, "sqlstate", None) == "P7501"
+                else:
+                    raise AssertionError("Synthetic catalog rollback was not raised")
+            else:
+                changed = future.result(timeout=16)
+                assert changed.status == (
+                    "archived" if action == "archive" else "active"
+                )
+                assert changed.version == before_version + 1
+    finally:
+        rollback_marker[0] = False
+    if stage == "paused_rollback":
+        assert group_state(owner, group) == (before_status, before_version)
+        assert events(owner, ORG, group, action) == before_events
+        assert session_state(owner, gate.session_id, gate.digest) == before_session
+    else:
+        assert group_state(owner, group) == (
+            "archived" if action == "archive" else "active",
+            before_version + 1,
+        )
+        assert events(owner, ORG, group, action) == before_events + 1
+    with owner.begin() as released:
+        released.exec_driver_sql("SET LOCAL statement_timeout='5s'")
+        assert released.exec_driver_sql(
+            "SELECT pg_try_advisory_xact_lock(670013::bigint)"
+        ).scalar_one()
+        assert (
+            released.execute(
+                text(SESSION_LOCK),
+                {"id": gate.session_id, "digest": gate.digest},
+            ).scalar_one()
+            == gate.session_id
+        )
+        assert (
+            released.execute(text(ROW_LOCK), {"org": ORG, "group": group}).scalar_one()
+            == group_state(owner, group)[0]
+        )
+    assert events(owner, OTHER, other_group, action) == other_events
+    assert roster(owner) == expected_roster
+
+
 def main() -> None:
     owner = create_database_engine()
     with owner.connect() as db:
@@ -233,6 +375,9 @@ def main() -> None:
             CREATE FUNCTION public.test_archive_pause() RETURNS trigger
             LANGUAGE plpgsql AS $$ BEGIN
                 PERFORM pg_advisory_xact_lock(772345::bigint);
+                IF current_setting('veriq.test_archive_rollback', true) = 'on' THEN
+                    RAISE EXCEPTION 'synthetic catalog rollback' USING ERRCODE='P7501';
+                END IF;
                 RETURN NULL;
             END $$;
             CREATE TRIGGER zz_test_archive_pause AFTER UPDATE
@@ -242,10 +387,15 @@ def main() -> None:
     expected_roster = roster(owner)
     assert len(expected_roster) == 3
     pids: Queue[int] = Queue()
+    rollback_marker = [False]
 
     def trace_writer(db: Connection) -> None:
         if current_thread() is not main_thread():
             db.exec_driver_sql("SET LOCAL statement_timeout='15s'")
+            if rollback_marker[0]:
+                db.exec_driver_sql(
+                    "SELECT set_config('veriq.test_archive_rollback','on',true)"
+                )
             pids.put(db.exec_driver_sql("SELECT pg_backend_pid()").scalar_one())
 
     event.listen(api, "begin", trace_writer)
@@ -268,9 +418,22 @@ def main() -> None:
                 expected_roster=expected_roster,
                 other_group=other_group,
             )
+    for stage in ("authority", "session", "paused_commit", "paused_rollback"):
+        check_stage(
+            owner,
+            catalog,
+            actor,
+            sessions,
+            pids,
+            rollback_marker,
+            source,
+            other_group,
+            expected_roster,
+            stage,
+        )
     print(
-        "Archive/restore: both lock orders, NOWAIT 55P03, fresh status, "
-        "catalog audit and unchanged A/B roster passed"
+        "Archive/restore: eight row-lock orders, authority/session/group stages, "
+        "COMMIT/ROLLBACK release, audit and unchanged A/B roster passed"
     )
 
 
