@@ -154,6 +154,7 @@ def main() -> None:
     secret = token_hex(32)
     admin = create_database_engine()
     caller: Engine | None = None
+    client_override: Engine | None = None
     try:
         setup(admin, secret)
         caller = create_engine(
@@ -239,6 +240,32 @@ def main() -> None:
         assert observed(admin)[0] == 1
         no_wait_lock(admin, blocked=False)
 
+        # A fresh physical connection can override the role default at startup.
+        client_override = create_engine(
+            database_url().set(username=CALLER, password=secret),
+            poolclass=NullPool,
+            hide_parameters=True,
+            connect_args={"connect_timeout": 2, "options": "-c transaction_timeout=0"},
+        )
+        with client_override.connect() as db:
+            assert db.exec_driver_sql("SELECT current_user,session_user").one() == (
+                CALLER,
+                CALLER,
+            )
+            config = settings(db)
+            assert config["transaction_timeout"] == ("0", "client", "user")
+            assert config["statement_timeout"][0] == "0"
+            assert config["idle_in_transaction_session_timeout"][0] == "0"
+            model_event(db)
+            no_wait_lock(admin, blocked=True)
+            db.exec_driver_sql("SELECT pg_sleep(2)")
+            assert db.exec_driver_sql("SELECT pg_backend_pid()").scalar_one() > 0
+            no_wait_lock(admin, blocked=True)
+            assert observed(admin)[0] == 1
+            db.rollback()
+        assert observed(admin) == (1, baseline[1])
+        no_wait_lock(admin, blocked=False)
+
         with caller.connect() as db:
             assert settings(db)["transaction_timeout"][0] == str(TEST_LIMIT_MS)
             assert settings(db)["statement_timeout"][0] == "0"
@@ -250,6 +277,8 @@ def main() -> None:
             f"SQLSTATE active={active_sqlstate} idle={idle_sqlstate}"
         )
     finally:
+        if client_override is not None:
+            client_override.dispose()
         if caller is not None:
             caller.dispose()
         admin.dispose()
