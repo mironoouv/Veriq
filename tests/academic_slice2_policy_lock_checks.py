@@ -1,6 +1,7 @@
 """Probe proposed policy-row ACL and locks in a disposable migrated PostgreSQL."""
 
 from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import timedelta
 from queue import Queue
 from time import monotonic, sleep
 from typing import cast
@@ -55,7 +56,10 @@ def tenants(owner: Engine) -> tuple[tuple[str, str], ...]:
 
 
 def wait_blocked(
-    owner: Engine, blocker_pid: int, writer_pid: int, future: Future[int]
+    owner: Engine,
+    blocker_pid: int,
+    writer_pid: int,
+    future: Future[int] | Future[int | None],
 ) -> None:
     deadline = monotonic() + 8
     with owner.connect() as db:
@@ -79,6 +83,34 @@ def write_policy(writer: Engine, pids: Queue[int], version: int) -> int:
             (version,),
         )
     return version
+
+
+# Test-only compare-and-swap writer: no product policy table or function exists.
+def change_version(
+    writer: Engine,
+    expected: int,
+    limits: tuple[timedelta, timedelta, timedelta, timedelta],
+    pids: Queue[int] | None = None,
+) -> int | None:
+    with writer.begin() as db:
+        db.exec_driver_sql("SET LOCAL statement_timeout='12s'")
+        if pids is not None:
+            pids.put(db.exec_driver_sql("SELECT pg_backend_pid()").scalar_one())
+        return cast(
+            int | None,
+            db.exec_driver_sql(
+                f"UPDATE {TABLE} SET version=version+1, privileged_idle=%s, "
+                "privileged_absolute=%s, ordinary_idle=%s, ordinary_absolute=%s "
+                "WHERE policy_key='transfer' AND version=%s RETURNING version",
+                (*limits, expected),
+            ).scalar_one_or_none(),
+        )
+
+
+def limits_of(
+    state: tuple[object, ...],
+) -> tuple[timedelta, timedelta, timedelta, timedelta]:
+    return cast(tuple[timedelta, timedelta, timedelta, timedelta], state[3:7])
 
 
 def setup(owner: Engine) -> None:
@@ -266,6 +298,102 @@ def check_locks(owner: Engine, engines: dict[str, Engine]) -> None:
     assert tenants(owner) == tenant_before
 
 
+def check_versions(owner: Engine, engines: dict[str, Engine]) -> None:
+    executor = engines[EXECUTOR]
+    writer = engines[POLICY_OWNER]
+    tenant_before = tenants(owner)
+    initial = policy_state(owner)
+    assert initial[1] == 2
+    original = limits_of(initial)
+    changed = (
+        timedelta(minutes=15),
+        timedelta(hours=7),
+        timedelta(hours=1),
+        timedelta(hours=11),
+    )
+
+    # Positive control: an unchanged version survives both READ COMMITTED reads.
+    with executor.begin() as reader:
+        reader.exec_driver_sql("SET LOCAL statement_timeout='5s'")
+        first = reader.exec_driver_sql(f"SELECT version FROM {TABLE}").scalar_one()
+        assert first == reader.exec_driver_sql(LOCK).scalar_one() == 2
+
+    # The first read does not lock the row. Both commits happen independently.
+    with executor.begin() as reader:
+        reader.exec_driver_sql("SET LOCAL statement_timeout='5s'")
+        first = reader.exec_driver_sql(f"SELECT version FROM {TABLE}").scalar_one()
+        assert first == 2
+        assert change_version(writer, 2, changed) == 3
+        assert limits_of(policy_state(owner)) == changed
+        assert change_version(writer, 3, original) == 4
+        final = reader.exec_driver_sql(LOCK).scalar_one()
+        assert final == 4 and final != first
+        assert limits_of(tuple(reader.exec_driver_sql(STATE).one())) == original
+    assert policy_state(owner)[1] == 4
+    assert change_version(writer, 2, changed) is None
+    assert policy_state(owner)[1] == 4
+    assert limits_of(policy_state(owner)) == original
+
+    # A SQL rollback publishes neither the new version nor any of four limits.
+    with writer.connect() as db:
+        transaction = db.begin()
+        try:
+            db.exec_driver_sql("SET LOCAL statement_timeout='5s'")
+            assert (
+                db.exec_driver_sql(
+                    f"UPDATE {TABLE} SET version=version+1, privileged_idle=%s, "
+                    "privileged_absolute=%s, ordinary_idle=%s, ordinary_absolute=%s "
+                    "WHERE policy_key='transfer' AND version=4 RETURNING version",
+                    changed,
+                ).scalar_one()
+                == 5
+            )
+            assert policy_state(owner)[1] == 4
+        finally:
+            transaction.rollback()
+    assert policy_state(owner)[1] == 4
+    assert limits_of(policy_state(owner)) == original
+
+    # Two writers start with version 4. The second waits, then its CAS fails.
+    waiting: Queue[int] = Queue()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with writer.connect() as first_writer:
+            transaction = first_writer.begin()
+            try:
+                first_writer.exec_driver_sql("SET LOCAL statement_timeout='12s'")
+                first_pid = first_writer.exec_driver_sql(
+                    "SELECT pg_backend_pid()"
+                ).scalar_one()
+                assert (
+                    first_writer.exec_driver_sql(
+                        f"UPDATE {TABLE} SET version=version+1, privileged_idle=%s, "
+                        "privileged_absolute=%s, ordinary_idle=%s, ordinary_absolute=%s "
+                        "WHERE policy_key='transfer' AND version=4 RETURNING version",
+                        changed,
+                    ).scalar_one()
+                    == 5
+                )
+                future = pool.submit(change_version, writer, 4, original, waiting)
+                second_pid = waiting.get(timeout=5)
+                wait_blocked(owner, first_pid, second_pid, future)
+                assert policy_state(owner)[1] == 4
+                transaction.commit()
+            finally:
+                if transaction.is_active:
+                    transaction.rollback()
+        assert future.result(timeout=12) is None
+    committed = policy_state(owner)
+    assert committed[1] == 5 and limits_of(committed) == changed
+
+    # Returning the old values is a new committed version, not transaction rollback.
+    assert change_version(writer, 5, original) == 6
+    restored = policy_state(owner)
+    assert restored[1] == 6 and limits_of(restored) == original
+    assert restored[0] == initial[0] and restored[2] == initial[2]
+    assert restored[7] == initial[7]
+    assert tenants(owner) == tenant_before
+
+
 def main() -> None:
     owner = create_database_engine()
     engines: dict[str, Engine] = {}
@@ -274,9 +402,11 @@ def main() -> None:
         engines = {actor: role(actor) for actor in ROLES}
         check_acl(owner, engines)
         check_locks(owner, engines)
+        check_versions(owner, engines)
         print(
             "Policy model: column ACL, share/NOWAIT, writer order, rollback, "
-            "reader compatibility, no-op UPDATE and A/B isolation passed"
+            "reader compatibility, no-op UPDATE, version A/B/A, stale CAS "
+            "and synthetic tenant isolation passed"
         )
     finally:
         for engine in engines.values():
