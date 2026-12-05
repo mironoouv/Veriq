@@ -221,11 +221,11 @@ def setup(owner: Engine) -> None:
                 SELECT active,admission_open,version,admission_revision
                   INTO current_row FROM {TABLE}
                  WHERE policy_key='transfer' FOR SHARE NOWAIT;
-                IF NOT FOUND OR NOT (
+                IF NOT FOUND OR (
                     current_row.active AND current_row.admission_open
                     AND current_row.version=expected_version
                     AND current_row.admission_revision=expected_revision
-                ) THEN
+                ) IS NOT TRUE THEN
                     RETURN false;
                 END IF;
                 INSERT INTO {SCHEMA}.admission_events(marker)
@@ -494,6 +494,12 @@ def check_admission(owner: Engine, engines: dict[str, Engine]) -> None:
     with executor.begin() as db:
         assert db.exec_driver_sql(MODEL_CALL, (6, 2)).scalar_one() is True
     assert event_count(owner) == 1
+    open_before = policy_state(owner)
+    for incomplete_pair in ((None, 2), (6, None), (None, None)):
+        with executor.begin() as db:
+            assert db.exec_driver_sql(MODEL_CALL, incomplete_pair).scalar_one() is False
+        assert event_count(owner) == 1
+        assert policy_state(owner) == open_before
 
     # open -> closed -> open preserves limits/version but invalidates old proof.
     assert switch_admission(writer, 6, 2, False) == 3
