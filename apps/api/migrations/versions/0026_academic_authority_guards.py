@@ -97,6 +97,10 @@ def upgrade() -> None:
         LANGUAGE plpgsql SECURITY DEFINER
         SET search_path=pg_catalog,pg_temp AS $$
         BEGIN
+            IF TG_TABLE_NAME='membership_roles' AND TG_OP='TRUNCATE' THEN
+                RAISE EXCEPTION 'Teacher role history cannot be truncated'
+                    USING ERRCODE='23514';
+            END IF;
             IF TG_TABLE_NAME='membership_roles' AND TG_OP='DELETE' THEN
                 IF EXISTS (
                     SELECT 1 FROM public.organization_roles AS r
@@ -142,6 +146,11 @@ def upgrade() -> None:
         CREATE TRIGGER academic_teacher_role_removed
             AFTER DELETE ON public.membership_roles
             FOR EACH ROW EXECUTE FUNCTION public.veriq_teacher_authority_loss();
+        -- The existing authority guard runs first and takes exclusive 670013.
+        -- TRUNCATE has no row events, so it must fail before removing grants.
+        CREATE TRIGGER zz_teacher_roles_truncate_guard
+            BEFORE TRUNCATE ON public.membership_roles
+            FOR EACH STATEMENT EXECUTE FUNCTION public.veriq_teacher_authority_loss();
         CREATE TRIGGER academic_teacher_membership_changed
             AFTER UPDATE OF status,grant_epoch ON public.organization_memberships
             FOR EACH ROW EXECUTE FUNCTION public.veriq_teacher_authority_loss();

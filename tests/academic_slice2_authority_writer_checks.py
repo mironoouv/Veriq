@@ -247,7 +247,50 @@ def main() -> None:
                 "55P03",
             )
     with owner.begin() as db:
-        assert not revoked(db, insert(db, ORG, second_a, ADMIN))
+        sixth = insert(db, ORG, second_a, ADMIN)
+        assert not revoked(db, sixth)
+
+    with owner.begin() as db:
+        history_sql = (
+            f"SELECT organization_id,id,group_id,membership_id,grant_epoch,"
+            f"granted_at,revoked_at FROM {TABLE} ORDER BY organization_id,id"
+        )
+        roles_sql = (
+            "SELECT organization_id,membership_id,grant_epoch,role_id "
+            "FROM public.membership_roles ORDER BY organization_id,membership_id,role_id"
+        )
+        history_before = db.exec_driver_sql(history_sql).all()
+        roles_before = db.exec_driver_sql(roles_sql).all()
+        revision_sql = "SELECT revision FROM public.mfa_recovery_authority WHERE id"
+        revision_before = db.exec_driver_sql(revision_sql).scalar_one()
+        expect_state(db, "TRUNCATE public.membership_roles", "23514")
+        assert db.exec_driver_sql(history_sql).all() == history_before
+        assert db.exec_driver_sql(roles_sql).all() == roles_before
+        assert db.exec_driver_sql(revision_sql).scalar_one() == revision_before
+        assert not revoked(db, fifth) and not revoked(db, sixth)
+
+        db.exec_driver_sql(
+            "DELETE FROM public.membership_roles WHERE organization_id=%s "
+            "AND membership_id=%s AND role_id=%s",
+            (ORG, ADMIN, teacher_role),
+        )
+        assert revoked(db, fifth) and revoked(db, sixth)
+        db.exec_driver_sql(
+            "INSERT INTO public.membership_roles"
+            "(organization_id,membership_id,role_id) VALUES (%s,%s,%s)",
+            (ORG, ADMIN, teacher_role),
+        )
+        assert revoked(db, fifth) and revoked(db, sixth)
+        history_after = db.exec_driver_sql(history_sql).all()
+        assert [row[:6] for row in history_after] == [row[:6] for row in history_before]
+        assert all(
+            before.revoked_at == after.revoked_at
+            for before, after in zip(history_before, history_after, strict=True)
+            if before.revoked_at is not None
+        )
+        assert [row for row in history_after if row.organization_id == OTHER] == [
+            row for row in history_before if row.organization_id == OTHER
+        ]
 
     for name in ("veriq_api", "veriq_worker"):
         with role(name).begin() as db:
