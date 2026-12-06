@@ -15,6 +15,9 @@ CATALOG_CHECKS = Path(__file__).with_name("academic_catalog_checks.py")
 AUTHORITY_WRITER_CHECKS = Path(__file__).with_name(
     "academic_slice2_authority_writer_checks.py"
 )
+TRANSFER_MIGRATION_CHECKS = Path(__file__).with_name(
+    "academic_slice2_transfer_migration_checks.py"
+)
 IMPORT_CHECKS = Path(__file__).with_name("bulk_import_checks.py")
 JOINING_CHECKS = Path(__file__).with_name("organization_joining_checks.py")
 PASSWORD_CHECKS = Path(__file__).with_name("password_recovery_checks.py")
@@ -135,10 +138,11 @@ def scratch(database_name: str, *args: str, stdin: str | None = None) -> None:
 
 
 def main() -> None:
-    if os.environ.get("COMPOSE_PROJECT_NAME") not in {
+    project = os.environ.get("COMPOSE_PROJECT_NAME", "")
+    if project not in {
         "veriq-ci",
         "veriq-worker-smoke-local",
-    }:
+    } and not project.startswith("veriq-t2-"):
         raise SystemExit("Use the dedicated local or CI Compose project")
     database_name = f"memberships_test_{uuid4().hex}"
     checks = CHECKS.read_text(encoding="utf-8")
@@ -278,11 +282,25 @@ def main() -> None:
             "-",
             stdin=AUTHORITY_WRITER_CHECKS.read_text(encoding="utf-8"),
         )
+        scratch(authority_db, "alembic", "upgrade", "head")
         scratch(authority_db, "alembic", "current", "--check-heads")
     finally:
         database(f"DROP DATABASE {authority_db}")
+    transfer_db = f"transfer_schema_test_{uuid4().hex}"
+    database(f"CREATE DATABASE {transfer_db}")
+    try:
+        scratch(transfer_db, "alembic", "upgrade", "0026")
+        scratch(
+            transfer_db,
+            "python",
+            "-",
+            stdin=TRANSFER_MIGRATION_CHECKS.read_text(encoding="utf-8"),
+        )
+        scratch(transfer_db, "alembic", "current", "--check-heads")
+    finally:
+        database(f"DROP DATABASE {transfer_db}")
     print(
-        "Identity smoke: fresh install, upgrades through 0026, runtime roles, TEN-01 and sessions passed."
+        "Identity smoke: fresh install, upgrades through 0027, runtime roles, TEN-01 and sessions passed."
     )
 
 

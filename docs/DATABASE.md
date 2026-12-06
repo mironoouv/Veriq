@@ -333,3 +333,29 @@ Session digests must be handled like credentials. A caller holding a
 current session proof can act within that session's permissions. This
 migration does not change the trust model for direct catalog reads.
 Downgrade is refused because it would remove mandatory audit.
+
+## Academic transfer schema (0027)
+
+Revision 0027 adds a unique `(organization_id,id,membership_id)` key to
+`group_memberships` without changing existing intervals. The separate
+`academic_group_transfer_events` journal has exactly eleven required columns:
+`id`, `organization_id`, `request_id`, `actor_user_id`,
+`actor_membership_id`, `student_membership_id`, `source_interval_id`,
+`target_interval_id`, `occurred_at`, `action`, and `outcome`. Its four composite
+foreign keys bind the actor account and membership, student membership, and
+both intervals to one tenant and one student. Each reference uses RESTRICT.
+The request is unique within its tenant, intervals differ, time is finite,
+and the only accepted values are `roster_transfer` and `succeeded`.
+
+The journal has FORCE RLS and no runtime UPDATE, DELETE, or TRUNCATE grant.
+Only the NOLOGIN `veriq_transfer_executor` has tenant-scoped SELECT and INSERT;
+API and worker have no direct DML. The future command must prove tenant and
+authorization before setting its transaction-local tenant context. The
+separate singleton `academic_transfer_policy` has FORCE RLS, fixed privileged
+idle/absolute intervals of 30 minutes/8 hours and ordinary intervals of
+2 hours/12 hours, `policy_version`, `admission_revision`, and
+`admission_open=false` initially. A trigger rejects row removal, version
+reuse, and admission transitions without the next revision. Only the migration
+principal owns and can change the policy; runtime roles have no write grant.
+The schema does not open transfer admission or implement the command. Restore
+requires closing admission and reconciling state before any later opening.
