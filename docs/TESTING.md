@@ -98,3 +98,17 @@ Windows и GitHub Actions выполняют один сценарий. Producti
 данными, рестарт PostgreSQL, TEN-01 и конкурентные сценарии остаются в
 `memberships_smoke.py`. Матрица и замеры приведены в
 [Security Validation Report](AUTH_SECURITY_VALIDATION.md).
+
+## Academic transfer schema (0027)
+
+After `docker --context desktop-linux info`, run the existing
+`tests/memberships_smoke.py` harness in a dedicated Compose project with
+synthetic passwords and PostgreSQL 17.11. Its transfer-schema scratch database
+starts at populated 0026, upgrades to 0027, and checks preservation of
+intervals, the eleven event columns, four composite foreign keys, tenant A/B
+negative inserts, duplicate request and interval rejection, fixed event
+values, closed policy transitions, FORCE RLS, and actual runtime ACLs. The
+normal fresh installation reaches 0027 as well. Clean up only the dedicated
+project with `compose down --volumes`; never reuse another task's project.
+This verifies the schema portion of TEN-01/AUD-01. The authorized command,
+HTTPS, and restore acceptance remain in T3–T5.
