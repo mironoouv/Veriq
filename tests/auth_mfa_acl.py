@@ -17,6 +17,19 @@ INVOKERS = {
     "veriq_recovery_permission(uuid,uuid,text)",
     "veriq_recovery_superadmin(uuid)",
 }
+AUTHORITY_TABLES = {
+    "organizations",
+    "organization_memberships",
+    "organization_roles",
+    "organization_role_permissions",
+    "membership_roles",
+    "platform_roles",
+    "platform_role_permissions",
+    "platform_role_assignments",
+    "mfa_recovery_sources",
+    "organization_mfa_policies",
+    "academic_group_teacher_assignments",
+}
 FUNCTIONS = (
     ("veriq_mfa_primary(uuid,bytea,interval[])", f"{ID},{DIGEST},{LIMITS}", MFA),
     ("veriq_mfa_account(uuid,bigint)", f"{ID},1::bigint", MFA),
@@ -76,19 +89,25 @@ def recovery_trigger(database):
         row = owner.execute("""
             SELECT p.proowner::regrole::text,p.prosecdef,p.proconfig,
               EXISTS(SELECT FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner)))
-                     WHERE grantee=0 AND privilege_type='EXECUTE'),
-              count(*) FILTER (WHERE t.tgenabled='O' AND NOT t.tgisinternal)
-            FROM pg_proc p LEFT JOIN pg_trigger t ON t.tgfoid=p.oid
+                     WHERE grantee=0 AND privilege_type='EXECUTE')
+            FROM pg_proc p
             WHERE p.oid='public.veriq_recovery_authority_changed()'::regprocedure
-            GROUP BY p.oid
         """).fetchone()
         assert row == (
             "veriq_session_store",
             True,
             ["search_path=pg_catalog, pg_temp"],
             False,
-            10,
         ), row
+        triggers = owner.execute("""
+            SELECT c.relname,t.tgenabled,t.tgisinternal
+            FROM pg_trigger AS t JOIN pg_class AS c ON c.oid=t.tgrelid
+            WHERE t.tgfoid='public.veriq_recovery_authority_changed()'::regprocedure
+            ORDER BY c.relname
+        """).fetchall()
+        assert triggers == [
+            (table, "O", False) for table in sorted(AUTHORITY_TABLES)
+        ], triggers
 
 
 def authority_revocation(database):
